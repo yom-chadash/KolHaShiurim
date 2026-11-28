@@ -1,32 +1,16 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:kol_hashiurim/core/database/database.dart';
 import 'package:kol_hashiurim/core/providers/providers.dart';
-import 'package:kol_hashiurim/features/user_panel/providers/user_panel_providers.dart';
-import 'package:kol_hashiurim/features/user_panel/widgets/transfer_details_panel.dart';
-import 'package:kol_hashiurim/services/device_service.dart';
-import 'package:kol_hashiurim/services/file_service.dart';
+import 'package:kol_hashiurim/features/user_panel/widgets/audio_preview_panel.dart';
+import 'package:kol_hashiurim/services/scoped_file_system.dart';
+import 'package:kol_hashiurim/services/upload_service.dart';
 
 import 'helpers/test_log_service.dart';
-
-class _CopyService extends FileService {
-  _CopyService() : super(TestLogService());
-
-  @override
-  Future<void> copyFile({
-    required File sourceFile,
-    required String destinationDirectory,
-    required String newFileName,
-  }) async {
-    await sourceFile.copy('$destinationDirectory/$newFileName');
-  }
-}
 
 Future<void> _pumpUntil(WidgetTester tester, bool Function() ready) async {
   for (var i = 0; i < 100 && !ready(); i++) {
@@ -42,24 +26,26 @@ void main() {
   for (final deleteSource in [true, false]) {
     testWidgets(
       deleteSource
-          ? 'source deletion waits for preview release before completing transfer'
-          : 'keeping the source does not tear down the preview player',
+          ? 'preview release precedes publication and deferred source deletion'
+          : 'preview release and committed upload preserve an unselected source',
       (tester) async {
         final directory = Directory.systemTemp.createTempSync(
           'preview-delete-',
         );
         final source = File('${directory.path}/source.wav')
-          ..writeAsStringSync('audio');
-        final database = AppDatabase.forTesting(NativeDatabase.memory());
+          ..writeAsStringSync('original audio bytes');
+        final destination = Directory('${directory.path}/destination')
+          ..createSync();
         final logger = TestLogService();
-        final devices = DeviceService(logger, scanDevices: () async => []);
         final release = Completer<void>();
         var releaseRequested = false;
         var loaded = false;
-        var completed = false;
+        UploadTransaction? receipt;
+        final key = GlobalKey<AudioPreviewPanelState>();
         final messenger =
             TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
         final channels = <MethodChannel>[];
+
         void mock(String name, Future<Object?> Function(MethodCall) handler) {
           final channel = MethodChannel(name);
           channels.add(channel);
@@ -100,35 +86,17 @@ void main() {
         });
 
         final container = ProviderContainer(
-          overrides: [
-            databaseProvider.overrideWithValue(database),
-            logServiceProvider.overrideWithValue(logger),
-            deviceServiceProvider.overrideWithValue(devices),
-            fileServiceProvider.overrideWithValue(_CopyService()),
-            authStateProvider.overrideWith(
-              (ref) => AuthStateNotifier(ref, enableDevicePolling: false),
-            ),
-            allowedRabbisProvider.overrideWith(
-              (ref) => Stream.value([
-                UserPermissionInfo(
-                  rabbi: Rabbi(
-                    id: 1,
-                    name: 'Test rabbi',
-                    targetPath: directory.path,
-                  ),
-                  specificPaths: [null],
-                ),
-              ]),
-            ),
-          ],
+          overrides: [logServiceProvider.overrideWithValue(logger)],
         );
         addTearDown(() async {
           if (!release.isCompleted) release.complete();
+          if (receipt != null) await tester.runAsync(() => receipt!.commit());
           await tester.pumpWidget(const SizedBox.shrink());
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
           await tester.pump();
           container.dispose();
-          devices.dispose();
-          await database.close();
           for (final channel in channels) {
             messenger.setMockMethodCallHandler(channel, null);
           }
@@ -140,45 +108,51 @@ void main() {
             container: container,
             child: MaterialApp(
               home: Scaffold(
-                body: TransferDetailsPanel(
-                  selectedFile: source,
-                  onCopyComplete: () => completed = true,
+                body: Column(
+                  children: [
+                    AudioPreviewPanel(key: key, file: source),
+                    FilledButton(
+                      onPressed: () async {
+                        // This is the same awaited boundary used when leaving the
+                        // wizard's selection step and before any media mutation.
+                        await key.currentState!.stop();
+                        receipt = await UploadService().publish(
+                          source: source,
+                          sourceScope: ScopedFileSystem(
+                            rootPath: directory.path,
+                          ),
+                          destinationScope: ScopedFileSystem(
+                            rootPath: destination.path,
+                          ),
+                          destinationDirectory: destination.path,
+                          fileName: 'published.wav',
+                          deleteSourceOnCommit: deleteSource,
+                        );
+                      },
+                      child: const Text('העלה'),
+                    ),
+                  ],
                 ),
               ),
             ),
           ),
         );
-        await _pumpUntil(
-          tester,
-          () => loaded && find.text('בחר רב').evaluate().isNotEmpty,
+        await _pumpUntil(tester, () => loaded);
+        await tester.tap(find.text('העלה'));
+        await _pumpUntil(tester, () => releaseRequested);
+        expect(receipt, isNull);
+        expect(source.existsSync(), isTrue);
+        release.complete();
+        await _pumpUntil(tester, () => receipt != null);
+        expect(receipt!.destination.readAsStringSync(), 'original audio bytes');
+        expect(
+          source.existsSync(),
+          isTrue,
+          reason: 'source must survive throughout the undo window',
         );
-        await tester.tap(
-          find.byType(DropdownButtonFormField<UserPermissionInfo>),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Test rabbi').last);
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('העתק את השיעור'));
-        await _pumpUntil(
-          tester,
-          () => find.text('מחק קובץ מקור').evaluate().isNotEmpty,
-        );
-        await tester.tap(
-          find.text(deleteSource ? 'מחק קובץ מקור' : 'השאר קובץ מקור'),
-        );
-        if (deleteSource) {
-          await _pumpUntil(tester, () => releaseRequested || completed);
-          expect(releaseRequested, isTrue);
-          expect(source.existsSync(), isTrue);
-          expect(completed, isFalse);
-          release.complete();
-          await _pumpUntil(tester, () => completed);
-          expect(source.existsSync(), isFalse);
-        } else {
-          await _pumpUntil(tester, () => completed);
-          expect(source.existsSync(), isTrue);
-          expect(releaseRequested, isFalse);
-        }
+        await tester.runAsync(() => receipt!.commit());
+        expect(source.existsSync(), !deleteSource);
+        expect(receipt!.destination.existsSync(), isTrue);
         expect(tester.takeException(), isNull);
       },
     );

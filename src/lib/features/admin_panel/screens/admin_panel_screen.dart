@@ -1,9 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:kol_hashiurim/core/providers/providers.dart';
+import 'package:kol_hashiurim/core/launch_mode.dart';
 import 'package:kol_hashiurim/features/admin_panel/device_management_tab.dart';
 import 'package:kol_hashiurim/features/admin_panel/rabbi_management_tab.dart';
 import 'package:kol_hashiurim/features/admin_panel/user_management_tab.dart';
 import 'package:kol_hashiurim/features/admin_panel/widgets/settings_tab.dart';
+import 'package:kol_hashiurim/features/waiting_room/moderation_screen.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 class AdminPanelScreen extends ConsumerWidget {
@@ -12,15 +15,28 @@ class AdminPanelScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     return DefaultTabController(
-      length: 5,
+      length: 6,
       child: Scaffold(
         appBar: AppBar(
+          title: const Text('ניהול קול השיעורים'),
+          actions: [
+            TextButton.icon(
+              onPressed: () {
+                ref.read(moderatorSessionProvider.notifier).state = false;
+                ref.read(authStateProvider.notifier).logout();
+              },
+              icon: const Icon(Icons.logout),
+              label: const Text('התנתקות'),
+            ),
+          ],
           bottom: const TabBar(
+            isScrollable: true,
             tabs: [
               Tab(icon: Icon(Icons.person_outline), text: 'משתמשים'),
               Tab(icon: Icon(Icons.mic_external_on_outlined), text: 'רבנים'),
               Tab(icon: Icon(Icons.usb_outlined), text: 'התקנים'),
               Tab(icon: Icon(Icons.settings_outlined), text: 'הגדרות'),
+              Tab(icon: Icon(Icons.hourglass_empty), text: 'חדר המתנה'),
               Tab(icon: Icon(Icons.info_outline), text: 'אודות'),
             ],
           ),
@@ -32,6 +48,7 @@ class AdminPanelScreen extends ConsumerWidget {
             RabbiManagementTab(),
             DeviceManagementTab(),
             SettingsTab(),
+            ModerationScreen(embedded: true),
             _AboutTab(),
           ],
         ),

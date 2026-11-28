@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:math';
+
 import 'package:drift/drift.dart' as drift;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -9,6 +10,7 @@ import 'package:kol_hashiurim/core/providers/providers.dart';
 import 'package:kol_hashiurim/models/device_info.dart';
 import 'package:kol_hashiurim/services/log_service.dart';
 import 'package:path/path.dart' as p;
+
 class DeviceManagementTab extends ConsumerWidget {
   const DeviceManagementTab({super.key});
   @override
@@ -98,6 +100,7 @@ class DeviceManagementTab extends ConsumerWidget {
       ),
     );
   }
+
   void _showDeviceDialog(
     BuildContext context,
     WidgetRef ref, {
@@ -109,6 +112,7 @@ class DeviceManagementTab extends ConsumerWidget {
       builder: (context) => _DeviceDialog(device: device),
     );
   }
+
   void _showDeleteConfirmation(
     BuildContext context,
     String itemType,
@@ -143,12 +147,14 @@ class DeviceManagementTab extends ConsumerWidget {
     );
   }
 }
+
 class _DeviceDialog extends ConsumerStatefulWidget {
   final Device? device;
   const _DeviceDialog({this.device});
   @override
   ConsumerState<_DeviceDialog> createState() => __DeviceDialogState();
 }
+
 class __DeviceDialogState extends ConsumerState<_DeviceDialog> {
   late TextEditingController _serialController;
   late TextEditingController _sourcePathController;
@@ -157,6 +163,9 @@ class __DeviceDialogState extends ConsumerState<_DeviceDialog> {
   String? _mountPath;
   bool _isLoading = false;
   bool _isChangingSerial = false;
+  bool _restrictSource = true;
+  bool _suspended = false;
+  bool _policyLoading = false;
   late final LogService _logService;
   @override
   void initState() {
@@ -172,14 +181,34 @@ class __DeviceDialogState extends ConsumerState<_DeviceDialog> {
     _mountPath = null;
     if (widget.device != null) {
       _findCurrentMountPath();
+      _loadPolicy();
     }
   }
+
+  Future<void> _loadPolicy() async {
+    _policyLoading = true;
+    try {
+      final policy = await ref
+          .read(databaseProvider)
+          .getDevicePolicy(widget.device!.id);
+      if (mounted) {
+        setState(() {
+          _restrictSource = policy.restrictSource;
+          _suspended = policy.suspended;
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _policyLoading = false);
+    }
+  }
+
   @override
   void dispose() {
     _serialController.dispose();
     _sourcePathController.dispose();
     super.dispose();
   }
+
   Future<void> _findCurrentMountPath() async {
     if (widget.device == null) return;
     _logService.logInfo(
@@ -206,6 +235,7 @@ class __DeviceDialogState extends ConsumerState<_DeviceDialog> {
       );
     }
   }
+
   String _generateRandomSerial() {
     final random = Random();
     const chars = 'ABCDEF0123456789';
@@ -225,6 +255,7 @@ class __DeviceDialogState extends ConsumerState<_DeviceDialog> {
     _logService.logInfo('Generated random serial number: $generatedSerial');
     return generatedSerial;
   }
+
   Future<void> _locateDevice() async {
     setState(() => _isLoading = true);
     _logService.logUserActivity('Admin initiated device location process.');
@@ -248,7 +279,9 @@ class __DeviceDialogState extends ConsumerState<_DeviceDialog> {
       ConnectedDeviceInfo? foundDrive;
       try {
         foundDrive = connectedDevices.firstWhere(
-          (d) => selectedPath.startsWith(d.mountPath),
+          (d) =>
+              p.equals(p.normalize(selectedPath), p.normalize(d.mountPath)) ||
+              p.isWithin(p.normalize(d.mountPath), p.normalize(selectedPath)),
         );
       } on StateError {
         foundDrive = null;
@@ -300,6 +333,7 @@ class __DeviceDialogState extends ConsumerState<_DeviceDialog> {
       }
     }
   }
+
   Future<void> _changeDeviceSerial() async {
     setState(() => _isChangingSerial = true);
     final newSerial = _generateRandomSerial();
@@ -312,14 +346,16 @@ class __DeviceDialogState extends ConsumerState<_DeviceDialog> {
           .changeVolumeSerialNumber(_mountPath!, newSerial);
       _serialController.text = newSerial;
       if (widget.device != null) {
-        await ref.read(databaseProvider).updateDevice(
-          DevicesCompanion(
-            id: drift.Value(widget.device!.id),
-            serialNumber: drift.Value(newSerial),
-            userId: drift.Value(_selectedUserId ?? widget.device!.userId),
-            sourcePath: drift.Value(_sourcePathController.text),
-          ),
-        );
+        await ref
+            .read(databaseProvider)
+            .updateDevice(
+              DevicesCompanion(
+                id: drift.Value(widget.device!.id),
+                serialNumber: drift.Value(newSerial),
+                userId: drift.Value(_selectedUserId ?? widget.device!.userId),
+                sourcePath: drift.Value(_sourcePathController.text),
+              ),
+            );
         _logService.logUserActivity(
           'Database updated automatically with new serial for existing device ID: ${widget.device!.id}',
         );
@@ -344,9 +380,7 @@ class __DeviceDialogState extends ConsumerState<_DeviceDialog> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text(
-              'שגיאה בשינוי המספר הסידורי. וודא שיש הרשאות מנהל.',
-            ),
+            content: Text('שגיאה בשינוי המספר הסידורי. וודא שיש הרשאות מנהל.'),
             backgroundColor: Colors.red,
           ),
         );
@@ -357,19 +391,28 @@ class __DeviceDialogState extends ConsumerState<_DeviceDialog> {
       }
     }
   }
+
   Future<void> _saveDevice() async {
     if (_formKey.currentState!.validate()) {
-      final serialNumber = _serialController.text;
+      if (_policyLoading) return;
+      final digits = _serialController.text
+          .trim()
+          .replaceAll('-', '')
+          .toUpperCase();
+      final serialNumber = '${digits.substring(0, 4)}-${digits.substring(4)}';
       final companion = DevicesCompanion(
         serialNumber: drift.Value(serialNumber),
         sourcePath: drift.Value(_sourcePathController.text),
         userId: drift.Value(_selectedUserId!),
       );
       try {
+        final db = ref.read(databaseProvider);
+        int? savedDeviceId = widget.device?.id;
         if (widget.device == null) {
           final newDeviceId = await ref
               .read(databaseProvider)
               .insertDevice(companion);
+          savedDeviceId = newDeviceId;
           _logService.logUserActivity(
             'Admin added new device: $serialNumber (ID: $newDeviceId), assigned to user ID: $_selectedUserId, SourcePath: ${_sourcePathController.text}',
           );
@@ -383,6 +426,13 @@ class __DeviceDialogState extends ConsumerState<_DeviceDialog> {
             'Admin updated device: ${widget.device!.serialNumber} (ID: ${widget.device!.id}) to $serialNumber, assigned to user ID: $_selectedUserId, SourcePath: ${_sourcePathController.text}',
           );
         }
+        await db.saveDevicePolicy(
+          DevicePoliciesCompanion(
+            deviceId: drift.Value(savedDeviceId!),
+            restrictSource: drift.Value(_restrictSource),
+            suspended: drift.Value(_suspended),
+          ),
+        );
         if (mounted) {
           Navigator.of(context).pop();
         }
@@ -406,6 +456,7 @@ class __DeviceDialogState extends ConsumerState<_DeviceDialog> {
       );
     }
   }
+
   @override
   Widget build(BuildContext context) {
     final usersAsync = ref.watch(allUsersProvider);
@@ -475,6 +526,37 @@ class __DeviceDialogState extends ConsumerState<_DeviceDialog> {
                   border: OutlineInputBorder(),
                 ),
                 textAlign: TextAlign.start,
+                validator: (value) {
+                  final raw = (value ?? '').trim();
+                  final normalized = raw.replaceAll('\\', '/');
+                  return p.windows.isAbsolute(raw) ||
+                          p.posix.isAbsolute(normalized) ||
+                          normalized.split('/').contains('..')
+                      ? 'יש להזין נתיב יחסי בתוך ההתקן.'
+                      : null;
+                },
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('הגבלת ניווט לתיקיית המקור'),
+                subtitle: const Text(
+                  'כבוי: התיקייה היא ברירת מחדל וניתן לנווט בכל ההתקן.',
+                ),
+                value: _restrictSource,
+                onChanged: _policyLoading
+                    ? null
+                    : (value) => setState(() => _restrictSource = value),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('השהיית ההתקן'),
+                subtitle: const Text(
+                  'ההגדרות נשמרות אך לא ניתן להתחבר באמצעות התקן זה.',
+                ),
+                value: _suspended,
+                onChanged: _policyLoading
+                    ? null
+                    : (value) => setState(() => _suspended = value),
               ),
               const SizedBox(height: 16),
               usersAsync.when(
@@ -522,7 +604,10 @@ class __DeviceDialogState extends ConsumerState<_DeviceDialog> {
           },
           child: const Text('ביטול'),
         ),
-        FilledButton(onPressed: _saveDevice, child: const Text('שמירה')),
+        FilledButton(
+          onPressed: _policyLoading ? null : _saveDevice,
+          child: const Text('שמירה'),
+        ),
       ],
     );
   }

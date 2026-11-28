@@ -1,6 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:kol_hashiurim/core/providers/providers.dart';
 import 'package:tray_manager/tray_manager.dart';
+
 import 'window_actions.dart';
 
 class TrayInitializer with TrayListener {
@@ -16,9 +17,15 @@ class TrayInitializer with TrayListener {
     final menu = Menu(
       items: [
         MenuItem(
-          label: 'פתח פאנל ניהול',
-          onClick: (_) =>
-              _container.read(authStateProvider.notifier).loginAsAdmin(),
+          label: 'פתח קול השיעורים',
+          onClick: (_) => WindowActions.showCurrentPanel(),
+        ),
+        MenuItem(
+          label: 'כניסה לניהול',
+          onClick: (_) {
+            _container.read(authStateProvider.notifier).logout();
+            WindowActions.showAdminPanel();
+          },
         ),
         MenuItem.separator(),
         MenuItem(label: 'יציאה', onClick: (_) => WindowActions.exitApp()),
@@ -29,7 +36,7 @@ class TrayInitializer with TrayListener {
 
   @override
   void onTrayIconMouseDown() {
-    _container.read(authStateProvider.notifier).loginAsAdmin();
+    WindowActions.showCurrentPanel();
   }
 
   @override

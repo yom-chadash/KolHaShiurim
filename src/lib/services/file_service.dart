@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:io';
+
 import 'package:path/path.dart' as p;
 import 'package:kol_hashiurim/services/log_service.dart';
 import 'package:kol_hashiurim/services/process_runner.dart';
+import 'package:kol_hashiurim/services/atomic_file.dart';
+import 'package:kol_hashiurim/services/scoped_file_system.dart';
 import 'package:kol_hashiurim/utils/file_name_sanitizer.dart';
 
 typedef ProcessRunner = Future<ProcessResult> Function(
@@ -23,18 +26,16 @@ class FileService {
     ProcessRunner? processRunner,
     Duration ffmpegCheckTimeout = const Duration(seconds: 5),
     Duration ffmpegConversionTimeout = const Duration(minutes: 10),
-  })  : _processRunner = processRunner ?? runProcess,
-        _ffmpegCheckTimeout = ffmpegCheckTimeout,
-        _ffmpegConversionTimeout = ffmpegConversionTimeout;
+  }) : _processRunner = processRunner ?? runProcess,
+       _ffmpegCheckTimeout = ffmpegCheckTimeout,
+       _ffmpegConversionTimeout = ffmpegConversionTimeout;
 
   String _getSafeFileName(String newFileName) {
     final extension = p.extension(newFileName);
-    final fallbackName =
-        extension.isNotEmpty ? 'untitled$extension' : 'untitled';
-    return sanitizeFileName(
-      newFileName,
-      fallback: fallbackName,
-    );
+    final fallbackName = extension.isNotEmpty
+        ? 'untitled$extension'
+        : 'untitled';
+    return sanitizeFileName(newFileName, fallback: fallbackName);
   }
 
   Future<void> _ensureFfmpegAvailable() async {
@@ -42,11 +43,9 @@ class FileService {
       return;
     }
     try {
-      final result = await _processRunner(
-        'ffmpeg',
-        ['-version'],
-        timeout: _ffmpegCheckTimeout,
-      );
+      final result = await _processRunner('ffmpeg', [
+        '-version',
+      ], timeout: _ffmpegCheckTimeout);
       if (result.exitCode == 0) {
         _ffmpegAvailable = true;
         await _logService.logInfo('FFmpeg availability check passed.');
@@ -95,25 +94,11 @@ class FileService {
     }
 
     final List<File> audioFiles = [];
-    final supportedExtensions = [
-      '.mp3',
-      '.wav',
-      '.m4a',
-      '.flac',
-      '.aac',
-      '.ogg',
-      '.wma',
-      '.aiff',
-      '.alac',
-      '.amr',
-      '.opus',
-      '.dsd',
-      '.pcm',
-    ];
+    final supportedExtensions = ScopedFileSystem.audioExtensions;
 
     try {
       // NEW: Add try-catch for directory listing
-      await for (final entity in dir.list()) {
+      await for (final entity in dir.list(followLinks: false)) {
         if (entity is File) {
           final extension = p.extension(entity.path).toLowerCase();
           if (supportedExtensions.contains(extension)) {
@@ -144,10 +129,7 @@ class FileService {
       _logService.logWarning(
         'Source file missing before copy: ${sourceFile.path}',
       );
-      throw FileSystemException(
-        'Source file does not exist',
-        sourceFile.path,
-      );
+      throw FileSystemException('Source file does not exist', sourceFile.path);
     }
     final safeFileName = _getSafeFileName(newFileName);
     if (safeFileName != newFileName) {
@@ -176,9 +158,11 @@ class FileService {
     }
 
     final destinationPath = p.join(destinationDirectory, safeFileName);
+    final temporary = await destDir.createTemp('.kol-copy-');
     try {
-      await sourceFile.copy(destinationPath);
-      if (!await File(destinationPath).exists()) {
+      final stagedPath = p.join(temporary.path, safeFileName);
+      await sourceFile.copy(stagedPath);
+      if (!await File(stagedPath).exists()) {
         _logService.logError(
           'Copy reported success but destination file missing: $destinationPath',
           null,
@@ -186,9 +170,8 @@ class FileService {
         );
         throw Exception('Copy did not produce destination file.');
       }
-      _logService.logInfo(
-        'File copied successfully to $destinationPath.',
-      );
+      await moveWithoutReplacing(stagedPath, destinationPath);
+      _logService.logInfo('File copied successfully to $destinationPath.');
     } catch (e, st) {
       _logService.logError(
         'Failed to copy file from ${sourceFile.path} to $destinationPath',
@@ -196,6 +179,8 @@ class FileService {
         st,
       );
       throw Exception('Failed to copy file: $e');
+    } finally {
+      if (await temporary.exists()) await temporary.delete(recursive: true);
     }
   }
 
@@ -209,10 +194,7 @@ class FileService {
       _logService.logWarning(
         'Source file missing before conversion: ${sourceFile.path}',
       );
-      throw FileSystemException(
-        'Source file does not exist',
-        sourceFile.path,
-      );
+      throw FileSystemException('Source file does not exist', sourceFile.path);
     }
     final safeFileName = _getSafeFileName(newFileName);
     if (safeFileName != newFileName) {
@@ -241,15 +223,17 @@ class FileService {
       }
     }
     final destinationPath = p.join(destinationDirectory, safeFileName);
+    final temporary = await destDir.createTemp('.kol-convert-');
+    final stagedPath = p.join(temporary.path, safeFileName);
 
     final args = [
       '-nostdin',
       '-i',
       sourceFile.path,
-      '-y', // Overwrite output files without asking
+      '-n', // Never overwrite even our isolated temporary output.
       '-b:a', // Audio bitrate
       '${bitrate}k',
-      destinationPath,
+      stagedPath,
     ];
 
     try {
@@ -268,25 +252,18 @@ class FileService {
         );
         throw Exception('FFmpeg conversion failed: ${result.stderr}');
       }
-      if (!await File(destinationPath).exists()) {
+      if (!await File(stagedPath).exists()) {
         _logService.logError(
           'FFmpeg reported success but output file is missing: $destinationPath',
           null,
           StackTrace.current,
         );
-        throw Exception(
-          'FFmpeg conversion did not produce an output file.',
-        );
+        throw Exception('FFmpeg conversion did not produce an output file.');
       }
-      _logService.logInfo(
-        'FFmpeg conversion successful to $destinationPath.',
-      );
+      await moveWithoutReplacing(stagedPath, destinationPath);
+      _logService.logInfo('FFmpeg conversion successful to $destinationPath.');
     } on ProcessException catch (e, st) {
-      _logService.logError(
-        'ProcessException during FFmpeg execution',
-        e,
-        st,
-      );
+      _logService.logError('ProcessException during FFmpeg execution', e, st);
       throw Exception(
         'Failed to execute ffmpeg. Is it installed and in your PATH? Error: $e',
       );
@@ -300,12 +277,10 @@ class FileService {
         'FFmpeg conversion timed out. Please verify the source file and try again.',
       );
     } catch (e, st) {
-      _logService.logError(
-        'Unknown error during FFmpeg conversion',
-        e,
-        st,
-      );
+      _logService.logError('Unknown error during FFmpeg conversion', e, st);
       rethrow;
+    } finally {
+      if (await temporary.exists()) await temporary.delete(recursive: true);
     }
   }
 }

@@ -1,7 +1,7 @@
 name: kol_hashiurim
 description: "A secure transfer system for Torah shiurim recordings."
 publish_to: 'none'
-version: 0.3.0+5
+version: 0.4.0+6
 
 environment:
   sdk: '>=3.8.0 <4.0.0'
@@ -14,6 +14,8 @@ dependencies:
   device_manager: ^0.0.7
   cupertino_icons: ^1.0.6
   flutter_riverpod: ^2.6.1
+  cryptography: ^2.9.0
+  crypto: ^3.0.7
   virtual_keyboard_custom_layout: ^1.0.1
   drift: ^2.31.0
   sqlite3_flutter_libs: ^0.5.41

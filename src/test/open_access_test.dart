@@ -5,13 +5,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kol_hashiurim/core/database/database.dart';
 import 'package:kol_hashiurim/core/providers/providers.dart';
 import 'package:kol_hashiurim/core/router/router.dart';
-import 'package:kol_hashiurim/features/admin_panel/screens/admin_panel_screen.dart';
+import 'package:kol_hashiurim/features/auth/login_screen.dart';
+import 'package:kol_hashiurim/features/auth/admin_login_screen.dart';
 import 'package:kol_hashiurim/services/device_service.dart';
 
 import 'helpers/test_log_service.dart';
 
 void main() {
-  testWidgets('fresh installation opens administration without activation', (
+  testWidgets('public entry guards administration and transfer routes', (
     tester,
   ) async {
     final database = AppDatabase.forTesting(NativeDatabase.memory());
@@ -20,6 +21,15 @@ void main() {
     final container = ProviderContainer(
       overrides: [
         databaseProvider.overrideWithValue(database),
+        securitySettingsProvider.overrideWith(
+          (ref) => Stream.value(
+            const SecuritySetting(
+              id: 1,
+              waitingRoomEnabled: false,
+              allowDocuments: false,
+            ),
+          ),
+        ),
         logServiceProvider.overrideWithValue(logger),
         deviceServiceProvider.overrideWithValue(devices),
         authStateProvider.overrideWith(
@@ -47,13 +57,23 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(router.routeInformationProvider.value.uri.path, '/admin');
-    expect(find.byType(AdminPanelScreen), findsOneWidget);
+    expect(router.routeInformationProvider.value.uri.path, '/login');
+    expect(find.byType(LoginScreen), findsOneWidget);
+
+    router.go('/admin');
+    await tester.pumpAndSettle();
+    expect(router.routeInformationProvider.value.uri.path, '/admin-login');
+    expect(find.byType(AdminLoginScreen), findsOneWidget);
+    expect(find.text('הגדרה וכניסה לניהול'), findsNothing);
 
     // Device authorization still controls access to the transfer panel.
     router.go('/user');
     await tester.pumpAndSettle();
-    expect(router.routeInformationProvider.value.uri.path, '/admin');
+    expect(router.routeInformationProvider.value.uri.path, '/login');
+
+    router.go('/moderation');
+    await tester.pumpAndSettle();
+    expect(router.routeInformationProvider.value.uri.path, '/moderator-login');
 
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpAndSettle();

@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
 import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
 import 'package:path_provider/path_provider.dart';
@@ -15,20 +17,87 @@ part 'database.g.dart';
     UserRabbiPermissions,
     Transfers,
     AppSettings,
+    UserAccounts,
+    DevicePolicies,
+    PermissionPolicies,
+    SecuritySettings,
+    PendingUploads,
   ],
 )
 class AppDatabase extends _$AppDatabase {
-  AppDatabase() : super(_openConnection());
-  AppDatabase.forDirectory(Directory directory)
-    : super(_openConnection(directory));
-  AppDatabase.forTesting(super.executor);
+  final bool _watchExternalChanges;
+  final Duration _externalChangeInterval;
+  Timer? _externalChangeTimer;
+  Future<void>? _externalPoll;
+  int? _lastDataVersion;
+  bool _closing = false;
+
+  AppDatabase()
+    : _watchExternalChanges = true,
+      _externalChangeInterval = const Duration(seconds: 2),
+      super(_openConnection());
+  AppDatabase.forDirectory(
+    Directory directory, {
+    Duration externalChangeInterval = const Duration(seconds: 2),
+  }) : _watchExternalChanges = true,
+       _externalChangeInterval = externalChangeInterval,
+       super(_openConnection(directory));
+  AppDatabase.forTesting(
+    super.executor, {
+    bool watchExternalChanges = false,
+    Duration externalChangeInterval = const Duration(seconds: 2),
+  }) : _watchExternalChanges = watchExternalChanges,
+       _externalChangeInterval = externalChangeInterval;
+
+  Future<void> _startExternalChangePolling() async {
+    if (!_watchExternalChanges || _closing) return;
+    _lastDataVersion = (await customSelect(
+      'PRAGMA data_version',
+    ).getSingle()).read<int>('data_version');
+    _externalChangeTimer ??= Timer.periodic(_externalChangeInterval, (_) {
+      if (_closing || _externalPoll != null) return;
+      _externalPoll = _refreshExternalChanges().whenComplete(
+        () => _externalPoll = null,
+      );
+    });
+  }
+
+  Future<void> _refreshExternalChanges() async {
+    try {
+      final version = (await customSelect(
+        'PRAGMA data_version',
+      ).getSingle()).read<int>('data_version');
+      final previous = _lastDataVersion;
+      _lastDataVersion = version;
+      // SQLite changes data_version only for commits by another connection.
+      // Own writes already notify Drift and must not cause a refresh loop.
+      if (!_closing && previous != null && previous != version) {
+        notifyUpdates({
+          for (final table in allTables) TableUpdate(table.actualTableName),
+        });
+      }
+    } catch (_) {
+      // A temporary database lock is retried on the next poll. No state is
+      // changed on failure and close waits for any outstanding query.
+    }
+  }
 
   @override
-  int get schemaVersion => 6;
+  Future<void> close() async {
+    _closing = true;
+    _externalChangeTimer?.cancel();
+    _externalChangeTimer = null;
+    await _externalPoll;
+    await super.close();
+  }
+
+  @override
+  int get schemaVersion => 7;
 
   @override
   MigrationStrategy get migration {
     return MigrationStrategy(
+      beforeOpen: (_) => _startExternalChangePolling(),
       onCreate: (Migrator m) async {
         await m.createAll();
       },
@@ -59,6 +128,13 @@ class AppDatabase extends _$AppDatabase {
             ),
           );
         }
+        if (from < 7) {
+          await m.createTable(userAccounts);
+          await m.createTable(devicePolicies);
+          await m.createTable(permissionPolicies);
+          await m.createTable(securitySettings);
+          await m.createTable(pendingUploads);
+        }
       },
     );
   }
@@ -68,8 +144,20 @@ class AppDatabase extends _$AppDatabase {
 
   Future<int> insertUser(UsersCompanion user) => into(users).insert(user);
   Future<bool> updateUser(UsersCompanion user) => update(users).replace(user);
-  Future<int> deleteUser(int id) =>
-      (delete(users)..where((u) => u.id.equals(id))).go();
+  Future<int> deleteUser(int id) => transaction(() async {
+    final assigned = await (select(
+      devices,
+    )..where((d) => d.userId.equals(id))).get();
+    if (assigned.isNotEmpty) {
+      throw StateError('יש להסיר את התקני המשתמש לפני מחיקתו.');
+    }
+    await (delete(userAccounts)..where((a) => a.userId.equals(id))).go();
+    await (delete(permissionPolicies)..where((a) => a.userId.equals(id))).go();
+    await (delete(
+      userRabbiPermissions,
+    )..where((a) => a.userId.equals(id))).go();
+    return (delete(users)..where((u) => u.id.equals(id))).go();
+  });
 
   Stream<List<Device>> watchAllDevices() => select(devices).watch();
 
@@ -95,52 +183,80 @@ class AppDatabase extends _$AppDatabase {
       into(devices).insert(device);
   Future<bool> updateDevice(DevicesCompanion device) =>
       update(devices).replace(device);
-  Future<int> deleteDevice(int id) =>
-      (delete(devices)..where((d) => d.id.equals(id))).go();
+  Future<int> deleteDevice(int id) => transaction(() async {
+    await (delete(devicePolicies)..where((d) => d.deviceId.equals(id))).go();
+    return (delete(devices)..where((d) => d.id.equals(id))).go();
+  });
 
   Stream<List<Rabbi>> watchAllRabbis() => select(rabbis).watch();
   Future<int> insertRabbi(RabbisCompanion rabbi) => into(rabbis).insert(rabbi);
   Future<bool> updateRabbi(RabbisCompanion rabbi) =>
       update(rabbis).replace(rabbi);
-  Future<int> deleteRabbi(int id) =>
-      (delete(rabbis)..where((r) => r.id.equals(id))).go();
+  Future<int> deleteRabbi(int id) => transaction(() async {
+    await (delete(permissionPolicies)..where((p) => p.rabbiId.equals(id))).go();
+    await (delete(
+      userRabbiPermissions,
+    )..where((p) => p.rabbiId.equals(id))).go();
+    return (delete(rabbis)..where((r) => r.id.equals(id))).go();
+  });
 
   Stream<List<UserPermissionInfo>> watchPermissionsForUser(int userId) {
     final query = select(userRabbiPermissions).join([
       innerJoin(rabbis, rabbis.id.equalsExp(userRabbiPermissions.rabbiId)),
+      leftOuterJoin(
+        permissionPolicies,
+        permissionPolicies.userId.equalsExp(userRabbiPermissions.userId) &
+            permissionPolicies.rabbiId.equalsExp(userRabbiPermissions.rabbiId),
+      ),
     ])..where(userRabbiPermissions.userId.equals(userId));
-
-    return query.watch().map(
-      (rows) => rows.map((row) {
-        final p = row.readTable(userRabbiPermissions);
-        final rawPathData = p.specificPath;
-        List<String?> paths = [];
-        if (rawPathData != null && rawPathData.isNotEmpty) {
+    return query.watch().map((rows) {
+      final result = <int, UserPermissionInfo>{};
+      for (final row in rows) {
+        final permission = row.readTable(userRabbiPermissions);
+        final info = result.putIfAbsent(permission.rabbiId, () {
+          final raw = permission.specificPath;
+          List<String?> paths;
           try {
-            final decoded = json.decode(rawPathData) as List;
-            paths = decoded.map((e) => e as String?).toList();
-            if (paths.isEmpty) {
-              paths.add(null);
-            }
-          } catch (e) {
-            paths.add(rawPathData);
+            paths = raw == null || raw.isEmpty
+                ? [null]
+                : (json.decode(raw) as List).cast<String?>();
+          } catch (_) {
+            paths = [raw];
           }
-        } else {
-          paths.add(null);
+          if (paths.isEmpty) paths = [null];
+          return UserPermissionInfo(
+            rabbi: row.readTable(rabbis),
+            specificPaths: paths,
+          );
+        });
+        final policy = row.readTableOrNull(permissionPolicies);
+        if (policy != null) {
+          info.managePaths[normalizePermissionPath(policy.specificPath)] =
+              policy.canManage;
         }
-        return UserPermissionInfo(
-          rabbi: row.readTable(rabbis),
-          specificPaths: paths,
-        );
-      }).toList(),
-    );
+      }
+      return result.values.toList();
+    });
+  }
+
+  static String normalizePermissionPath(String? value) {
+    final text = (value ?? '').trim().replaceAll('\\', '/');
+    if (text.isEmpty) return '';
+    final normalized = p.posix
+        .normalize(text)
+        .replaceAll(RegExp(r'^/+|/+$'), '');
+    return normalized == '.' ? '' : normalized;
   }
 
   Future<void> setPermissionsForUser(
     int userId,
-    Map<int, List<String?>> permissions,
-  ) async {
+    Map<int, List<String?>> permissions, {
+    Map<int, Set<String>>? manageablePaths,
+  }) async {
     await transaction(() async {
+      await (delete(
+        permissionPolicies,
+      )..where((p) => p.userId.equals(userId))).go();
       await (delete(
         userRabbiPermissions,
       )..where((p) => p.userId.equals(userId))).go();
@@ -148,10 +264,21 @@ class AppDatabase extends _$AppDatabase {
       for (final entry in permissions.entries) {
         final rabbiId = entry.key;
         final paths = entry.value;
-        final cleanPaths = paths
-            .where((p) => p != null && p.trim().isNotEmpty)
-            .map((p) => p!.trim())
-            .toList();
+        final cleanPaths = <String?>[];
+        final seen = <String>{};
+        for (final raw in paths) {
+          final path = (raw ?? '').trim();
+          final portable = path.replaceAll('\\', '/');
+          if (p.posix.isAbsolute(portable) ||
+              p.windows.isAbsolute(path) ||
+              portable.split('/').contains('..')) {
+            throw ArgumentError('נתיב הרשאה חייב להיות יחסי ובתוך תיקיית הרב.');
+          }
+          final normalized = normalizePermissionPath(path);
+          if (seen.add(normalized)) {
+            cleanPaths.add(normalized.isEmpty ? null : normalized);
+          }
+        }
         final specificPathJson = json.encode(cleanPaths);
         await into(userRabbiPermissions).insert(
           UserRabbiPermissionsCompanion.insert(
@@ -160,8 +287,83 @@ class AppDatabase extends _$AppDatabase {
             specificPath: Value(specificPathJson),
           ),
         );
+        final allowed = cleanPaths.isEmpty ? <String?>[null] : cleanPaths;
+        for (final path in allowed) {
+          final normalized = normalizePermissionPath(path);
+          await into(permissionPolicies).insert(
+            PermissionPoliciesCompanion.insert(
+              userId: userId,
+              rabbiId: rabbiId,
+              specificPath: Value(normalized),
+              canManage: Value(
+                manageablePaths?[rabbiId]?.contains(normalized) ?? false,
+              ),
+            ),
+          );
+        }
       }
+      await into(userAccounts).insertOnConflictUpdate(
+        UserAccountsCompanion(
+          userId: Value(userId),
+          fullAccess: Value(
+            manageablePaths?.values.any((paths) => paths.isNotEmpty) ?? false,
+          ),
+        ),
+      );
     });
+  }
+
+  Future<UserAccount> getAccount(int userId) async {
+    return await (select(
+          userAccounts,
+        )..where((a) => a.userId.equals(userId))).getSingleOrNull() ??
+        UserAccount(
+          userId: userId,
+          loginMethod: 'device',
+          suspended: false,
+          fullAccess: false,
+        );
+  }
+
+  Future<DevicePolicy> getDevicePolicy(int deviceId) async {
+    return await (select(
+          devicePolicies,
+        )..where((a) => a.deviceId.equals(deviceId))).getSingleOrNull() ??
+        DevicePolicy(
+          deviceId: deviceId,
+          restrictSource: true,
+          suspended: false,
+        );
+  }
+
+  Future<void> saveAccount(UserAccountsCompanion account) =>
+      into(userAccounts).insertOnConflictUpdate(account);
+
+  Future<void> saveDevicePolicy(DevicePoliciesCompanion policy) =>
+      into(devicePolicies).insertOnConflictUpdate(policy);
+
+  Future<SecuritySetting> getSecuritySettings() async {
+    await into(securitySettings).insert(
+      SecuritySettingsCompanion.insert(),
+      mode: InsertMode.insertOrIgnore,
+    );
+    return (select(securitySettings)..where((s) => s.id.equals(1))).getSingle();
+  }
+
+  Stream<SecuritySetting> watchSecuritySettings() async* {
+    await getSecuritySettings();
+    yield* (select(
+      securitySettings,
+    )..where((s) => s.id.equals(1))).watchSingle();
+  }
+
+  Future<void> updateSecuritySettings(
+    SecuritySettingsCompanion settings,
+  ) async {
+    await getSecuritySettings();
+    await (update(
+      securitySettings,
+    )..where((s) => s.id.equals(1))).write(settings);
   }
 
   Future<List<UserRabbiPermission>> getPermissionsForUser(int userId) async {
@@ -209,7 +411,14 @@ class DeviceWithUser {
 class UserPermissionInfo {
   final Rabbi rabbi;
   final List<String?> specificPaths;
-  UserPermissionInfo({required this.rabbi, required this.specificPaths});
+  final Map<String, bool> managePaths;
+  UserPermissionInfo({
+    required this.rabbi,
+    required this.specificPaths,
+    Map<String, bool>? managePaths,
+  }) : managePaths = managePaths ?? {};
+  bool canManagePath(String? path) =>
+      managePaths[AppDatabase.normalizePermissionPath(path)] == true;
 }
 
 LazyDatabase _openConnection([Directory? directory]) {
@@ -227,6 +436,7 @@ LazyDatabase _openConnection([Directory? directory]) {
       file,
       setup: (database) {
         database.execute('PRAGMA journal_mode=WAL;');
+        database.execute('PRAGMA busy_timeout=5000;');
       },
     );
   });

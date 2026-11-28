@@ -13,8 +13,8 @@ AppVerName=קול השיעורים {#MyAppVersion}
 AppVersion={#MyAppVersion}
 AppPublisher=זה קל
 AppPublisherURL=https://nhlocal.github.io/?utm_source=kol_hashiurim&utm_medium=installer&utm_campaign=developer_credit
-AppSupportURL=https://github.com/NHLOCAL/KolHaShiurim/issues
-AppUpdatesURL=https://github.com/NHLOCAL/KolHaShiurim/releases
+AppSupportURL=https://github.com/yom-chadash/KolHaShiurim
+AppUpdatesURL=https://github.com/yom-chadash/KolHaShiurim/releases
 SetupIconFile="..\src\assets\icons\app_icon.ico"
 InfoBeforeFile=Readme.txt
 LicenseFile=..\LICENSE
@@ -43,9 +43,12 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\docs\מדריך שימוש.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\קול השיעורים"; Filename: "{app}\kol_hashiurim.exe"; Tasks: startmenuicon
-Name: "{commondesktop}\קול השיעורים"; Filename: "{app}\kol_hashiurim.exe"; Tasks: desktopicon
-Name: "{commonstartup}\קול השיעורים"; Filename: "{app}\kol_hashiurim.exe"; WorkingDir: "{app}"; Parameters: "--silent"
+Name: "{group}\קול השיעורים - העלאה"; Filename: "{app}\kol_hashiurim.exe"; WorkingDir: "{app}"; Tasks: startmenuicon
+Name: "{group}\קול השיעורים - ניהול"; Filename: "{app}\kol_hashiurim_admin.exe"; WorkingDir: "{app}"; Tasks: startmenuicon
+Name: "{commondesktop}\קול השיעורים - העלאה"; Filename: "{app}\kol_hashiurim.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+
+[InstallDelete]
+Type: files; Name: "{commonstartup}\קול השיעורים.lnk"
 
 [Run]
-Filename: "{app}\kol_hashiurim.exe"; Description: "הפעל את קול השיעורים עכשיו"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\kol_hashiurim_admin.exe"; Description: "הגדר את קול השיעורים עכשיו"; Flags: nowait postinstall skipifsilent

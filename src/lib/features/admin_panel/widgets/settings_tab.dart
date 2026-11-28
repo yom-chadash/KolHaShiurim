@@ -1,11 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
+
 import 'package:drift/drift.dart' as drift;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:kol_hashiurim/core/database/database.dart';
 import 'package:kol_hashiurim/core/providers/providers.dart';
+import 'package:kol_hashiurim/features/admin_panel/widgets/security_settings_card.dart';
 
 class SettingsTab extends ConsumerWidget {
   const SettingsTab({super.key});
@@ -21,13 +23,23 @@ class SettingsTab extends ConsumerWidget {
       final permissions = await db.select(db.userRabbiPermissions).get();
       final settings = await db.getAppSettings();
       final backupData = {
-        'version': 1,
+        'version': 2,
         'timestamp': DateTime.now().toIso8601String(),
         'users': users.map((u) => u.toJson()).toList(),
         'devices': devices.map((d) => d.toJson()).toList(),
         'rabbis': rabbis.map((r) => r.toJson()).toList(),
         'userRabbiPermissions': permissions.map((p) => p.toJson()).toList(),
         'appSettings': settings.toJson(),
+        'userAccounts': (await db.select(db.userAccounts).get())
+            .map((a) => a.toJson())
+            .toList(),
+        'devicePolicies': (await db.select(db.devicePolicies).get())
+            .map((a) => a.toJson())
+            .toList(),
+        'permissionPolicies': (await db.select(db.permissionPolicies).get())
+            .map((a) => a.toJson())
+            .toList(),
+        'securitySettings': (await db.getSecuritySettings()).toJson(),
       };
       final jsonString = const JsonEncoder.withIndent('  ').convert(backupData);
       final fileName =
@@ -120,9 +132,24 @@ class SettingsTab extends ConsumerWidget {
       final file = File(result.files.single.path!);
       final jsonString = await file.readAsString();
       final backupData = jsonDecode(jsonString);
+      final privatePaths = ref.read(privatePathsGuardProvider);
+      // Validate every destination before clearing any current configuration.
+      for (final raw in backupData['rabbis'] as List) {
+        await privatePaths.ensurePublicDirectory(raw['targetPath'] as String);
+      }
+      final incomingSecurity = backupData['securitySettings'];
+      if (incomingSecurity is Map &&
+          incomingSecurity['waitingRoomRootPath'] is String) {
+        await privatePaths.ensurePublicDirectory(
+          incomingSecurity['waitingRoomRootPath'] as String,
+        );
+      }
       final db = ref.read(databaseProvider);
       await db.transaction(() async {
         logService.logInfo("Starting database restore transaction.");
+        await db.delete(db.permissionPolicies).go();
+        await db.delete(db.devicePolicies).go();
+        await db.delete(db.userAccounts).go();
         await db.delete(db.userRabbiPermissions).go();
         await db.delete(db.devices).go();
         await db.delete(db.rabbis).go();
@@ -168,12 +195,13 @@ class SettingsTab extends ConsumerWidget {
           oldNewUserIdMap[oldId] = newId;
         }
         logService.logInfo("Restored ${oldNewUserIdMap.length} users.");
+        final oldNewDeviceIdMap = <int, int>{};
         final devicesList = backupData['devices'] as List;
         for (final deviceMap in devicesList) {
           final oldUserId = deviceMap['userId'] as int;
           final newUserId = oldNewUserIdMap[oldUserId];
           if (newUserId != null) {
-            await db
+            final newDeviceId = await db
                 .into(db.devices)
                 .insert(
                   DevicesCompanion.insert(
@@ -182,6 +210,7 @@ class SettingsTab extends ConsumerWidget {
                     sourcePath: deviceMap['sourcePath'] ?? '',
                   ),
                 );
+            oldNewDeviceIdMap[deviceMap['id'] as int] = newDeviceId;
           }
         }
         logService.logInfo("Restored devices.");
@@ -204,6 +233,76 @@ class SettingsTab extends ConsumerWidget {
           }
         }
         logService.logInfo("Restored permissions.");
+        for (final raw in (backupData['userAccounts'] as List? ?? [])) {
+          final map = Map<String, dynamic>.from(raw as Map);
+          final id = oldNewUserIdMap[map['userId']];
+          if (id == null) continue;
+          await db.saveAccount(
+            UserAccountsCompanion(
+              userId: drift.Value(id),
+              loginName: drift.Value(map['loginName'] as String?),
+              passwordHash: drift.Value(map['passwordHash'] as String?),
+              loginMethod: drift.Value(
+                map['loginMethod'] as String? ?? 'device',
+              ),
+              suspended: drift.Value(map['suspended'] as bool? ?? false),
+              fullAccess: drift.Value(map['fullAccess'] as bool? ?? false),
+            ),
+          );
+        }
+        for (final raw in (backupData['devicePolicies'] as List? ?? [])) {
+          final map = Map<String, dynamic>.from(raw as Map);
+          final id = oldNewDeviceIdMap[map['deviceId']];
+          if (id == null) continue;
+          await db.saveDevicePolicy(
+            DevicePoliciesCompanion(
+              deviceId: drift.Value(id),
+              restrictSource: drift.Value(
+                map['restrictSource'] as bool? ?? true,
+              ),
+              suspended: drift.Value(map['suspended'] as bool? ?? false),
+            ),
+          );
+        }
+        for (final raw in (backupData['permissionPolicies'] as List? ?? [])) {
+          final map = Map<String, dynamic>.from(raw as Map);
+          final uid = oldNewUserIdMap[map['userId']];
+          final rid = oldNewRabbiIdMap[map['rabbiId']];
+          if (uid == null || rid == null) continue;
+          await db
+              .into(db.permissionPolicies)
+              .insert(
+                PermissionPoliciesCompanion.insert(
+                  userId: uid,
+                  rabbiId: rid,
+                  specificPath: drift.Value(
+                    map['specificPath'] as String? ?? '',
+                  ),
+                  canManage: drift.Value(map['canManage'] as bool? ?? false),
+                ),
+              );
+        }
+        final security = backupData['securitySettings'];
+        if (security is Map) {
+          // Keep the current administrator password so a configuration import
+          // cannot silently change the active administrator's credentials.
+          await db.updateSecuritySettings(
+            SecuritySettingsCompanion(
+              moderatorPasswordHash: drift.Value(
+                security['moderatorPasswordHash'] as String?,
+              ),
+              waitingRoomEnabled: drift.Value(
+                security['waitingRoomEnabled'] as bool? ?? false,
+              ),
+              waitingRoomRootPath: drift.Value(
+                security['waitingRoomRootPath'] as String?,
+              ),
+              allowDocuments: drift.Value(
+                security['allowDocuments'] as bool? ?? false,
+              ),
+            ),
+          );
+        }
       });
       logService.logUserActivity(
         'Settings successfully restored from ${file.path}.',
@@ -239,6 +338,8 @@ class SettingsTab extends ConsumerWidget {
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
+              const SecuritySettingsCard(),
+              const SizedBox(height: 16),
               Card(
                 child: Padding(
                   padding: const EdgeInsets.all(16.0),

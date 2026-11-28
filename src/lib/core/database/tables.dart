@@ -49,3 +49,57 @@ class AppSettings extends Table {
   @override
   Set<Column> get primaryKey => {id};
 }
+
+/// Kept separately so existing USB-only installations preserve their data.
+class UserAccounts extends Table {
+  IntColumn get userId => integer().references(Users, #id)();
+  TextColumn get loginName => text().nullable().unique()();
+  TextColumn get passwordHash => text().nullable()();
+  TextColumn get loginMethod => text().withDefault(const Constant('device'))();
+  BoolColumn get suspended => boolean().withDefault(const Constant(false))();
+  BoolColumn get fullAccess => boolean().withDefault(const Constant(false))();
+  @override
+  Set<Column> get primaryKey => {userId};
+}
+
+class DevicePolicies extends Table {
+  IntColumn get deviceId => integer().references(Devices, #id)();
+  BoolColumn get restrictSource =>
+      boolean().withDefault(const Constant(true))();
+  BoolColumn get suspended => boolean().withDefault(const Constant(false))();
+  @override
+  Set<Column> get primaryKey => {deviceId};
+}
+
+class PermissionPolicies extends Table {
+  IntColumn get userId => integer().references(Users, #id)();
+  IntColumn get rabbiId => integer().references(Rabbis, #id)();
+  TextColumn get specificPath => text().withDefault(const Constant(''))();
+  BoolColumn get canManage => boolean().withDefault(const Constant(false))();
+  @override
+  Set<Column> get primaryKey => {userId, rabbiId, specificPath};
+}
+
+@DataClassName('SecuritySetting')
+class SecuritySettings extends Table {
+  IntColumn get id => integer().withDefault(const Constant(1))();
+  TextColumn get adminPasswordHash => text().nullable()();
+  TextColumn get moderatorPasswordHash => text().nullable()();
+  BoolColumn get waitingRoomEnabled =>
+      boolean().withDefault(const Constant(false))();
+  TextColumn get waitingRoomRootPath => text().nullable()();
+  BoolColumn get allowDocuments =>
+      boolean().withDefault(const Constant(false))();
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
+class PendingUploads extends Table {
+  IntColumn get id => integer().autoIncrement()();
+  TextColumn get stagingPath => text().unique()();
+  TextColumn get destinationDirectory => text()();
+  TextColumn get fileName => text()();
+  TextColumn get note => text().withDefault(const Constant(''))();
+  DateTimeColumn get submittedAt => dateTime()();
+  TextColumn get state => text().withDefault(const Constant('pending'))();
+}

@@ -1,12 +1,14 @@
 import 'dart:convert';
 import 'dart:io';
-import 'package:drift/drift.dart' as drift;
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:kol_hashiurim/core/database/database.dart';
 import 'package:kol_hashiurim/core/providers/providers.dart';
 import 'package:kol_hashiurim/services/log_service.dart';
+import 'package:kol_hashiurim/features/admin_panel/widgets/account_dialog.dart';
+import 'package:path/path.dart' as path;
 
 class UserManagementTab extends ConsumerWidget {
   const UserManagementTab({super.key});
@@ -14,6 +16,8 @@ class UserManagementTab extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final usersAsync = ref.watch(allUsersProvider);
+    final accounts =
+        ref.watch(allAccountsProvider).valueOrNull ?? <UserAccount>[];
     final logService = ref.read(logServiceProvider);
 
     return Scaffold(
@@ -31,7 +35,14 @@ class UserManagementTab extends ConsumerWidget {
           itemCount: users.length,
           itemBuilder: (context, index) {
             final user = users[index];
-            String subtitleText = 'משתמש רגיל';
+            final policies = accounts.where((a) => a.userId == user.id);
+            final account = policies.isEmpty ? null : policies.first;
+            String subtitleText = account?.suspended == true
+                ? 'חשבון מושהה'
+                : 'חשבון פעיל';
+            if (account?.loginName != null) {
+              subtitleText += ' • ${account!.loginName}';
+            }
             if (user.additionalInfo != null &&
                 user.additionalInfo!.isNotEmpty) {
               subtitleText += '\nפרטים נוספים: ${user.additionalInfo}';
@@ -123,107 +134,10 @@ class UserManagementTab extends ConsumerWidget {
   }
 
   void _showUserDialog(BuildContext context, WidgetRef ref, {User? user}) {
-    final nameController = TextEditingController(text: user?.name);
-    final additionalInfoController = TextEditingController(
-      text: user?.additionalInfo,
-    );
-    final formKey = GlobalKey<FormState>();
-    final logService = ref.read(logServiceProvider);
-
-    showDialog(
+    showDialog<void>(
       context: context,
-      builder: (context) {
-        return AlertDialog(
-          title: Text(user == null ? 'הוספת משתמש חדש' : 'עריכת משתמש'),
-          content: Form(
-            key: formKey,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextFormField(
-                  controller: nameController,
-                  decoration: const InputDecoration(
-                    labelText: 'שם משתמש',
-                    border: OutlineInputBorder(),
-                  ),
-                  validator: (v) => v!.isEmpty ? 'שדה חובה' : null,
-                  textAlign: TextAlign.start,
-                ),
-                const SizedBox(height: 16),
-                TextFormField(
-                  controller: additionalInfoController,
-                  decoration: const InputDecoration(
-                    labelText: 'פרטים נוספים (טלפון, שיעור, ועד וכו\')',
-                    border: OutlineInputBorder(),
-                  ),
-                  textAlign: TextAlign.start,
-                  minLines: 3,
-                  maxLines: 5,
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('ביטול'),
-            ),
-            FilledButton(
-              onPressed: () async {
-                if (formKey.currentState!.validate()) {
-                  final companion = UsersCompanion(
-                    name: drift.Value(nameController.text),
-                    additionalInfo: drift.Value(
-                      additionalInfoController.text.trim().isEmpty
-                          ? null
-                          : additionalInfoController.text.trim(),
-                    ),
-                  );
-                  try {
-                    if (user == null) {
-                      final newUserId = await ref
-                          .read(databaseProvider)
-                          .insertUser(companion);
-                      logService.logUserActivity(
-                        'Admin added new user: ${nameController.text} (ID: $newUserId)',
-                      );
-                    } else {
-                      await ref
-                          .read(databaseProvider)
-                          .updateUser(
-                            companion.copyWith(id: drift.Value(user.id)),
-                          );
-                      logService.logUserActivity(
-                        'Admin updated user: ${user.name} (ID: ${user.id}) to ${nameController.text}',
-                      );
-                    }
-                    if (context.mounted) {
-                      Navigator.of(context).pop();
-                    }
-                  } catch (e, st) {
-                    logService.logError(
-                      'Failed to save user: ${nameController.text}',
-                      e,
-                      st,
-                    );
-                    if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text(
-                            'שגיאה בשמירת המשתמש. פרטים נוספים ביומן.',
-                          ),
-                          backgroundColor: Colors.red,
-                        ),
-                      );
-                    }
-                  }
-                }
-              },
-              child: const Text('שמירה'),
-            ),
-          ],
-        );
-      },
+      barrierDismissible: false,
+      builder: (_) => AccountDialog(user: user),
     );
   }
 
@@ -282,6 +196,7 @@ class _PermissionsDialogState extends ConsumerState<_PermissionsDialog> {
   Set<int> _selectedRabbiIds = {};
   Map<int, List<TextEditingController>> _pathControllers = {};
   bool _isLoading = true;
+  Map<int, Set<String>> _manageablePaths = {};
   late final LogService _logService;
 
   @override
@@ -310,6 +225,18 @@ class _PermissionsDialogState extends ConsumerState<_PermissionsDialog> {
           .read(databaseProvider)
           .getPermissionsForUser(widget.user.id);
 
+      final db = ref.read(databaseProvider);
+      final policies = await (db.select(
+        db.permissionPolicies,
+      )..where((policy) => policy.userId.equals(widget.user.id))).get();
+      _manageablePaths = {};
+      for (final policy in policies) {
+        if (policy.canManage) {
+          _manageablePaths
+              .putIfAbsent(policy.rabbiId, () => <String>{})
+              .add(AppDatabase.normalizePermissionPath(policy.specificPath));
+        }
+      }
       if (mounted) {
         final newSelectedIds = <int>{};
         final newControllers = <int, List<TextEditingController>>{};
@@ -374,13 +301,15 @@ class _PermissionsDialogState extends ConsumerState<_PermissionsDialog> {
     );
 
     String? initialDirectory = rabbi.targetPath;
-    
+
     // Safety Check: Verify directory exists. If not, set initialDirectory to null
     // to let the OS picker open at the default location instead of crashing.
     if (initialDirectory.isNotEmpty) {
       final dir = Directory(initialDirectory);
       if (!await dir.exists()) {
-        _logService.logWarning('Initial directory does not exist: $initialDirectory. Using default picker location.');
+        _logService.logWarning(
+          'Initial directory does not exist: $initialDirectory. Using default picker location.',
+        );
         initialDirectory = null;
       }
     } else {
@@ -398,10 +327,17 @@ class _PermissionsDialogState extends ConsumerState<_PermissionsDialog> {
         // User cancelled
         return;
       }
-      
-      // We must check relation to base path from the Rabbi object, 
+
+      // We must check relation to base path from the Rabbi object,
       // not necessarily the one we used as initialDir (since user might have navigated elsewhere)
-      if (!selectedDirectory.startsWith(rabbi.targetPath)) {
+      if (!path.equals(
+            path.normalize(selectedDirectory),
+            path.normalize(rabbi.targetPath),
+          ) &&
+          !path.isWithin(
+            path.normalize(rabbi.targetPath),
+            path.normalize(selectedDirectory),
+          )) {
         if (mounted) {
           _logService.logWarning(
             'Selected directory ($selectedDirectory) is not within rabbi\'s base path (${rabbi.targetPath}).',
@@ -415,7 +351,9 @@ class _PermissionsDialogState extends ConsumerState<_PermissionsDialog> {
         return;
       }
 
-      String relativePath = selectedDirectory.substring(rabbi.targetPath.length);
+      String relativePath = selectedDirectory.substring(
+        rabbi.targetPath.length,
+      );
       relativePath = relativePath.replaceAll(r'\', '/');
       if (relativePath.startsWith('/')) {
         relativePath = relativePath.substring(1);
@@ -432,12 +370,14 @@ class _PermissionsDialogState extends ConsumerState<_PermissionsDialog> {
         setState(() {});
       }
     } catch (e, st) {
-       _logService.logError('Failed to pick directory', e, st);
-       if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('שגיאה בפתיחת בוחר הקבצים. בדוק את הלוגים.')),
-          );
-       }
+      _logService.logError('Failed to pick directory', e, st);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('שגיאה בפתיחת בוחר הקבצים. בדוק את הלוגים.'),
+          ),
+        );
+      }
     }
   }
 
@@ -516,22 +456,50 @@ class _PermissionsDialogState extends ConsumerState<_PermissionsDialog> {
                                       ),
                                     ),
                                   ),
-                                ..._pathControllers[rabbi.id]!
-                                    .asMap()
-                                    .entries
-                                    .map((entry) {
-                                      int idx = entry.key;
-                                      TextEditingController controller =
-                                          entry.value;
-                                      return Padding(
-                                        padding: const EdgeInsets.symmetric(
-                                          vertical: 4.0,
-                                        ),
-                                        child: TextFormField(
+                                if (_pathControllers[rabbi.id]!.isEmpty)
+                                  CheckboxListTile(
+                                    contentPadding: EdgeInsets.zero,
+                                    title: const Text(
+                                      'הרשאת ניהול קבצים בתיקיית הבסיס',
+                                    ),
+                                    subtitle: const Text(
+                                      'קריאה, שינוי שם, העברה ומחיקה; ללא סימון — העלאה בלבד.',
+                                    ),
+                                    value:
+                                        _manageablePaths[rabbi.id]?.contains(
+                                          '',
+                                        ) ??
+                                        false,
+                                    onChanged: (value) => setState(() {
+                                      final paths = _manageablePaths
+                                          .putIfAbsent(
+                                            rabbi.id,
+                                            () => <String>{},
+                                          );
+                                      value == true
+                                          ? paths.add('')
+                                          : paths.remove('');
+                                    }),
+                                  ),
+                                ..._pathControllers[rabbi.id]!.asMap().entries.map((
+                                  entry,
+                                ) {
+                                  int idx = entry.key;
+                                  TextEditingController controller =
+                                      entry.value;
+                                  return Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 4.0,
+                                    ),
+                                    child: Column(
+                                      children: [
+                                        TextFormField(
                                           controller: controller,
+                                          onChanged: (_) => setState(() {}),
                                           decoration: InputDecoration(
                                             labelText: 'נתיב משנה ${idx + 1}',
-                                            hintText: 'לדוגמה: תשפ״ד/שיעורים',
+                                            hintText:
+                                                'תשפ״ד/שיעורים (ריק = תיקיית הבסיס)',
                                             border: const OutlineInputBorder(),
                                             suffixIcon: Row(
                                               mainAxisSize: MainAxisSize.min,
@@ -564,8 +532,37 @@ class _PermissionsDialogState extends ConsumerState<_PermissionsDialog> {
                                           textAlign: TextAlign.start,
                                           textDirection: TextDirection.ltr,
                                         ),
-                                      );
-                                    }),
+                                        CheckboxListTile(
+                                          contentPadding: EdgeInsets.zero,
+                                          title: const Text(
+                                            'ניהול קבצים בנתיב זה',
+                                          ),
+                                          value:
+                                              _manageablePaths[rabbi.id]?.contains(
+                                                AppDatabase.normalizePermissionPath(
+                                                  controller.text,
+                                                ),
+                                              ) ??
+                                              false,
+                                          onChanged: (value) => setState(() {
+                                            final paths = _manageablePaths
+                                                .putIfAbsent(
+                                                  rabbi.id,
+                                                  () => <String>{},
+                                                );
+                                            final key =
+                                                AppDatabase.normalizePermissionPath(
+                                                  controller.text,
+                                                );
+                                            value == true
+                                                ? paths.add(key)
+                                                : paths.remove(key);
+                                          }),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                }),
                                 const SizedBox(height: 8),
                                 OutlinedButton.icon(
                                   onPressed: () => _addPathController(rabbi.id),
@@ -618,6 +615,7 @@ class _PermissionsDialogState extends ConsumerState<_PermissionsDialog> {
                         .setPermissionsForUser(
                           widget.user.id,
                           permissionsToSet,
+                          manageablePaths: _manageablePaths,
                         );
                     _logService.logUserActivity(
                       'Admin set permissions for user ${widget.user.name} (ID: ${widget.user.id}). Permissions: $permissionsToSet',

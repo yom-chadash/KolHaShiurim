@@ -1,5 +1,6 @@
 import 'dart:io' show Platform;
 import 'dart:ffi' as dart_ffi;
+
 import 'package:ffi/ffi.dart';
 import 'package:go_router/go_router.dart';
 import 'package:tray_manager/tray_manager.dart';
@@ -10,6 +11,7 @@ import 'package:win32/win32.dart' as win32;
 class WindowActions {
   static late GoRouter router;
   static VoidCallback? onWindowCloseCallback;
+  static Future<bool> Function()? beforeWindowClose;
 
   static Future<void> init() async {
     await windowManager.setPreventClose(true);
@@ -76,7 +78,13 @@ class WindowActions {
 
   static Future<void> showAdminPanel() async {
     await _switchToAdminMode();
-    router.go('/admin');
+    router.go('/admin-login');
+    await windowManager.show();
+    await windowManager.focus();
+  }
+
+  static Future<void> showCurrentPanel() async {
+    await _switchToAdminMode();
     await windowManager.show();
     await windowManager.focus();
   }
@@ -99,15 +107,26 @@ class WindowActions {
   }
 
   static Future<void> exitApp() async {
+    if (!(await beforeWindowClose?.call() ?? true)) return;
+    onWindowCloseCallback?.call();
     await trayManager.destroy();
     await windowManager.destroy();
   }
 }
 
 class _WindowListener extends WindowListener {
+  bool _closing = false;
   @override
-  void onWindowClose() {
-    WindowActions.onWindowCloseCallback?.call();
+  void onWindowClose() async {
+    if (_closing) return;
+    _closing = true;
+    try {
+      if (await WindowActions.beforeWindowClose?.call() ?? true) {
+        WindowActions.onWindowCloseCallback?.call();
+      }
+    } finally {
+      _closing = false;
+    }
   }
 
   @override

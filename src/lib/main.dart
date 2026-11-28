@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:kol_hashiurim/core/providers/providers.dart';
+import 'package:kol_hashiurim/core/launch_mode.dart';
 import 'package:kol_hashiurim/core/router/router.dart';
 import 'package:kol_hashiurim/sponsor_banner.dart';
 import 'package:kol_hashiurim/tray/tray_initializer.dart';
@@ -15,7 +16,10 @@ void main(List<String> args) async {
   // Removed CoInitializeEx call to prevent RPC_E_CHANGED_MODE error.
   // Flutter and window_manager already initialize COM on the main thread.
 
-  final container = ProviderContainer();
+  final isAdministration = args.contains('--admin');
+  final container = ProviderContainer(
+    overrides: [adminLaunchProvider.overrideWithValue(isAdministration)],
+  );
   final logService = container.read(logServiceProvider);
   await logService.init();
   logService.logInfo('Logger initialized in main.');
@@ -24,10 +28,14 @@ void main(List<String> args) async {
   logService.logInfo('startSilently = $startSilently');
   logService.logInfo('Process args: $args');
 
-  const WindowOptions windowOptions = WindowOptions(
+  await container.read(databaseProvider).getAppSettings();
+  final router = container.read(routerProvider);
+  WindowActions.router = router;
+
+  final windowOptions = WindowOptions(
     size: Size(1280, 720),
     center: true,
-    title: 'קול השיעורים',
+    title: isAdministration ? 'קול השיעורים - ניהול' : 'קול השיעורים',
   );
 
   await windowManager.waitUntilReadyToShow(windowOptions, () async {
@@ -41,7 +49,6 @@ void main(List<String> args) async {
         logService.logInfo('Application starting normally: showing window.');
         await windowManager.show();
         await windowManager.focus();
-        container.read(authStateProvider.notifier).loginAsAdmin();
       }
     } catch (e, st) {
       logService.logError('Error while handling readyToShow: $e\n$st');
@@ -52,14 +59,12 @@ void main(List<String> args) async {
   WindowActions.onWindowCloseCallback = () {
     logService.logUserActivity('Application window closed, logging out.');
     container.read(authStateProvider.notifier).logout();
+    container.read(moderatorSessionProvider.notifier).state = false;
+    WindowActions.hide();
   };
 
   await TrayInitializer(container).init();
 
-  final router = container.read(routerProvider);
-  WindowActions.router = router;
-
-  await container.read(databaseProvider).getAppSettings();
   logService.logInfo('App settings loaded.');
 
   runApp(UncontrolledProviderScope(container: container, child: const MyApp()));

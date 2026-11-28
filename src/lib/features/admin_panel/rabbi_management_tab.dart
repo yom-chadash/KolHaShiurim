@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:kol_hashiurim/core/database/database.dart';
 import 'package:kol_hashiurim/core/providers/providers.dart';
+import 'package:kol_hashiurim/services/private_paths.dart';
+
 class RabbiManagementTab extends ConsumerWidget {
   const RabbiManagementTab({super.key});
   @override
@@ -91,6 +93,7 @@ class RabbiManagementTab extends ConsumerWidget {
       ),
     );
   }
+
   void _showRabbiDialog(BuildContext context, WidgetRef ref, {Rabbi? rabbi}) {
     final nameController = TextEditingController(text: rabbi?.name);
     final pathController = TextEditingController(text: rabbi?.targetPath);
@@ -158,9 +161,12 @@ class RabbiManagementTab extends ConsumerWidget {
               if (formKey.currentState!.validate()) {
                 final companion = RabbisCompanion(
                   name: drift.Value(nameController.text),
-                  targetPath: drift.Value(pathController.text),
+                  targetPath: drift.Value(pathController.text.trim()),
                 );
                 try {
+                  await ref
+                      .read(privatePathsGuardProvider)
+                      .ensurePublicDirectory(pathController.text.trim());
                   if (rabbi == null) {
                     final newRabbiId = await ref
                         .read(databaseProvider)
@@ -194,6 +200,9 @@ class RabbiManagementTab extends ConsumerWidget {
                       'UNIQUE constraint failed: rabbis.name',
                     )) {
                       errorMessage = 'שם הרב שהוזן כבר קיים במערכת.';
+                    } else if (e is PrivatePathOverlapException ||
+                        e is FormatException) {
+                      errorMessage = e.toString();
                     }
                     ScaffoldMessenger.of(context).showSnackBar(
                       SnackBar(
@@ -211,6 +220,7 @@ class RabbiManagementTab extends ConsumerWidget {
       ),
     );
   }
+
   void _showDeleteConfirmation(
     BuildContext context,
     String itemType,

@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - dev
+      - 'feat/kiosk-*'
     tags:
       - 'v[0-9]*'
   workflow_dispatch:
@@ -59,7 +60,7 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.41.9'
+          flutter-version: '3.47.7'
           channel: stable
           cache: true
 
@@ -96,6 +97,9 @@ jobs:
         run: |
           if (-not (Test-Path -LiteralPath 'src/build/windows/x64/runner/Release/kol_hashiurim.exe')) {
             throw 'Windows release executable was not produced.'
+          }
+          if (-not (Test-Path -LiteralPath 'src/build/windows/x64/runner/Release/kol_hashiurim_admin.exe')) {
+            throw 'Separate administration executable was not produced.'
           }
 
       - name: Create portable ZIP
@@ -140,6 +144,7 @@ jobs:
             kol-hashiurim-${{ steps.version.outputs.release_tag }}-windows-portable.zip
             kol-hashiurim-${{ steps.version.outputs.release_tag }}-windows-setup.exe
           if-no-files-found: error
+          retention-days: 7
 
   release:
     name: Create draft GitHub release
