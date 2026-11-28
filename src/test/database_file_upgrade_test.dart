@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:drift/drift.dart';
+import 'package:drift/drift.dart' hide isNull;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kol_hashiurim/core/database/database.dart';
@@ -40,6 +40,16 @@ Future<AppDatabase> createLegacyDatabase(Directory directory) async {
     'INSERT INTO app_settings (id, convert_to_mp3, mp3_bitrate) '
     'VALUES (1, 1, 192)',
   );
+  // A real version-5 database does not contain the version-7 tables.
+  for (final table in [
+    'pending_uploads',
+    'security_settings',
+    'permission_policies',
+    'device_policies',
+    'user_accounts',
+  ]) {
+    await database.customStatement('DROP TABLE $table');
+  }
   await database.customStatement('PRAGMA user_version = 5');
   return database;
 }
@@ -63,6 +73,22 @@ void main() {
       final database = AppDatabase.forDirectory(directory);
       try {
         expect((await database.getAllUsers()).single.name, 'Old user');
+        expect((await database.getAccount(1)).loginMethod, 'device');
+        expect((await database.getAccount(1)).suspended, isFalse);
+        expect((await database.getDevicePolicy(1)).restrictSource, isTrue);
+        expect(
+          (await database.getSecuritySettings()).adminPasswordHash,
+          isNull,
+        );
+        expect(
+          (await database.getSecuritySettings()).waitingRoomEnabled,
+          isFalse,
+        );
+        expect(
+          (await database.watchPermissionsForUser(1).first).single
+              .canManagePath('weekly'),
+          isFalse,
+        );
         expect(
           (await database.getDeviceBySerial('OLD-DEVICE'))?.sourcePath,
           'recordings',
@@ -85,7 +111,7 @@ void main() {
         expect(
           (await database.customSelect('PRAGMA user_version').getSingle())
               .read<int>('user_version'),
-          6,
+          7,
         );
         expect(
           File(p.join(directory.path, 'torah_shiurim.sqlite')).existsSync(),

@@ -21,7 +21,10 @@ void main() {
     addTearDown(database.close);
 
     final userId = await database.insertUser(
-      UsersCompanion(name: const Value('Tester'), additionalInfo: const Value(null)),
+      UsersCompanion(
+        name: const Value('Tester'),
+        additionalInfo: const Value(null),
+      ),
     );
     await database.insertRabbi(
       RabbisCompanion(
@@ -40,6 +43,10 @@ void main() {
       ),
     );
 
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(UserManagementTab)),
+    );
+    await tester.runAsync(() => container.read(allUsersProvider.future));
     await tester.pumpAndSettle();
 
     await tester.tap(find.text('הרשאות'));
