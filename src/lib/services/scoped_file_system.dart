@@ -1,6 +1,86 @@
+import 'dart:ffi';
 import 'dart:io';
 
+import 'package:ffi/ffi.dart';
 import 'package:path/path.dart' as p;
+import 'package:win32/win32.dart' as win32;
+
+String _windowsNativePath(String path) =>
+    path.startsWith(r'\\') ? r'\\?\UNC\' + path.substring(2) : r'\\?\' + path;
+
+String _withoutWindowsNamespace(String path) {
+  if (path.startsWith(r'\\?\UNC\')) return r'\\' + path.substring(8);
+  if (path.startsWith(r'\\?\')) return path.substring(4);
+  return path;
+}
+
+/// Expands 8.3 spellings without treating them as filesystem redirections.
+/// GetLongPathName is a name expansion API, not a substitute for link checks.
+String _filesystemSpelling(String path) {
+  if (!Platform.isWindows) return p.normalize(path);
+  final native = _windowsNativePath(path).toNativeUtf16();
+  try {
+    final size = win32.GetLongPathName(native, nullptr, 0);
+    if (size == 0) {
+      throw FileSystemException(
+        'לא ניתן לקרוא את שם הנתיב.',
+        path,
+        OSError('GetLongPathNameW', win32.GetLastError()),
+      );
+    }
+    final buffer = calloc<Uint16>(size).cast<Utf16>();
+    try {
+      final written = win32.GetLongPathName(native, buffer, size);
+      if (written == 0 || written >= size) {
+        throw FileSystemException(
+          'הנתיב אינו זמין או השתנה בזמן הבדיקה.',
+          path,
+          OSError('GetLongPathNameW', win32.GetLastError()),
+        );
+      }
+      return p.normalize(_withoutWindowsNamespace(buffer.toDartString()));
+    } finally {
+      calloc.free(buffer);
+    }
+  } finally {
+    calloc.free(native);
+  }
+}
+
+void _rejectWindowsReparsePoint(String path) {
+  final native = _windowsNativePath(path).toNativeUtf16();
+  try {
+    // This API reports the entry's own attributes, including junctions and
+    // symbolic links, rather than only the attributes of their final target.
+    final attributes = win32.GetFileAttributes(native);
+    if (attributes == 0xFFFFFFFF) {
+      // INVALID_FILE_ATTRIBUTES
+      throw FileSystemException(
+        'לא ניתן לבדוק את הנתיב.',
+        path,
+        OSError('GetFileAttributesW', win32.GetLastError()),
+      );
+    }
+    if ((attributes & win32.FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+      throw FileSystemException('קישורים ונקודות ניתוב אינם מותרים.', path);
+    }
+  } finally {
+    calloc.free(native);
+  }
+}
+
+void _rejectWindowsRootAliases(String root) {
+  if (!Platform.isWindows) return;
+  final components = p.split(root);
+  var current = components.first;
+  // A drive/UNC share is the namespace anchor. Inspect every component below
+  // it, including ancestors of the configured root, so a junction cannot be
+  // hidden by configuring one of its ordinary descendant directories.
+  for (final component in components.skip(1)) {
+    current = p.join(current, component);
+    _rejectWindowsReparsePoint(current);
+  }
+}
 
 /// A filesystem boundary shared by the kiosk picker and every file mutation.
 /// Paths are checked lexically and against real filesystem paths. Links and
@@ -72,9 +152,15 @@ class ScopedFileSystem {
     if (!await Directory(rootPath).exists()) {
       throw FileSystemException('התיקייה או ההתקן אינם זמינים.', rootPath);
     }
-    final realRoot = await Directory(rootPath).resolveSymbolicLinks();
+    _rejectWindowsRootAliases(rootPath);
+    final realRoot = p.normalize(
+      _withoutWindowsNamespace(
+        await Directory(rootPath).resolveSymbolicLinks(),
+      ),
+    );
     // Do not silently accept replacement of the configured root with a link.
-    if (!p.equals(p.normalize(realRoot), rootPath)) {
+    // Windows may return a long name for a valid 8.3 root (e.g. RUNNER~1).
+    if (!p.equals(realRoot, _filesystemSpelling(rootPath))) {
       throw FileSystemException(
         'אין להשתמש בתיקיית שורש שהיא קישור.',
         rootPath,
@@ -95,11 +181,13 @@ class ScopedFileSystem {
       if (type == FileSystemEntityType.link) {
         throw FileSystemException('קישורים אינם מותרים בתיקייה זו.', current);
       }
+      if (Platform.isWindows) _rejectWindowsReparsePoint(current);
       final real = type == FileSystemEntityType.directory
           ? await Directory(current).resolveSymbolicLinks()
           : await File(current).resolveSymbolicLinks();
-      if (!containsPath(realRoot, real) ||
-          !p.equals(p.normalize(real), p.normalize(current))) {
+      final canonical = p.normalize(_withoutWindowsNamespace(real));
+      if (!containsPath(realRoot, canonical) ||
+          !p.equals(canonical, _filesystemSpelling(current))) {
         throw FileSystemException('הנתיב מפנה מחוץ לתיקייה המורשית.', current);
       }
       if (i < components.length - 1 && type != FileSystemEntityType.directory) {

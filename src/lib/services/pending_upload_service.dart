@@ -6,6 +6,7 @@ import 'package:drift/drift.dart';
 import 'package:path/path.dart' as p;
 
 import '../core/database/database.dart';
+import 'private_paths.dart';
 import 'scoped_file_system.dart';
 import 'upload_service.dart';
 
@@ -36,27 +37,25 @@ class PendingUploadService {
       allowDocuments: settings.allowDocuments,
     );
     await scope.resolvePath(scope.rootPath);
-    await stagingDirectory.create(recursive: true);
-    final staging = p.normalize(await stagingDirectory.resolveSymbolicLinks());
-    if (ScopedFileSystem.containsPath(scope.rootPath, staging) ||
-        ScopedFileSystem.containsPath(staging, scope.rootPath)) {
+    final privatePaths = PrivatePathsGuard(
+      stagingDirectory: () async => stagingDirectory,
+    );
+    try {
+      await privatePaths.ensurePublicDirectory(scope.rootPath);
+    } on PrivatePathOverlapException {
       throw StateError('יש לבחור יעד ציבורי נפרד מתיקיית ההמתנה הפרטית.');
     }
     final publicDirectories = await database.select(database.rabbis).get();
     for (final rabbi in publicDirectories) {
-      final directory = Directory(rabbi.targetPath);
-      final publicRoot = p.normalize(
-        await directory.exists()
-            ? await directory.resolveSymbolicLinks()
-            : p.absolute(directory.path),
-      );
-      if (ScopedFileSystem.containsPath(publicRoot, staging) ||
-          ScopedFileSystem.containsPath(staging, publicRoot)) {
+      try {
+        await privatePaths.ensurePublicDirectory(rabbi.targetPath);
+      } on PrivatePathOverlapException {
         throw StateError(
           'תיקיית ההמתנה הפרטית חופפת ליעד של ${rabbi.name}. יש לשנות את הגדרת היעד.',
         );
       }
     }
+    await stagingDirectory.create(recursive: true);
     return (settings, scope);
   }
 
